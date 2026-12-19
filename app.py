@@ -139,7 +139,7 @@ HTML_PAGE = """<!DOCTYPE html>
 <body>
 <div class="card">
   <h1>🤖 زقزق</h1>
-  <p class="sub">تكلم بحرية من غير ما تدوس كل شوية — الصوت هيطلع من سماعة زقزق!</p>
+  <p class="sub">تكلم بحرية — زقزق هيرد بصوت نقي من جهازك ويحرّك وشه قدامك!</p>
   <button id="autoBtn" class="mic-btn">🎤</button>
   <div class="bar-bg"><div id="lvl" class="bar-fill"></div></div>
   <div id="hint" style="text-align:center;font-size:13px;color:#94a3b8">اضغط مرة واحدة لتفعيل الاستماع التلقائي</div>
@@ -255,34 +255,54 @@ async function sendAudio(blob) {
   try {
     const r = await fetch('/api/talk', { method: 'POST', body: fd });
     const raw = await r.text();
-    try { showResult(JSON.parse(raw)); }
-    catch { log.innerText = '❌ خطأ سيرفر (' + r.status + '): ' + raw.slice(0, 250); }
+    try { await showResult(JSON.parse(raw)); }
+    catch { log.innerText = '❌ خطأ سيرفر (' + r.status + '): ' + raw.slice(0, 250); busy = false; }
   } catch (e) {
     log.innerText = '❌ خطأ اتصال: ' + e.message;
+    busy = false;
   }
-  setTimeout(() => { busy = false; if (autoMode && !sleeping) hint.innerText = 'الاستماع التلقائي شغال — اتكلم عادي!'; }, 1800);
 }
 
 async function sendText() {
   const input = document.getElementById('txt');
   const text = input.value.trim();
   if (!text) return;
-  input.value = ''; sleeping = false;
+  input.value = ''; sleeping = false; busy = true;
   const fd = new FormData(); fd.append('text', text);
   log.innerText = '⏳ زقزق بيفكر...';
   try {
     const r = await fetch('/api/talk', { method: 'POST', body: fd });
     const raw = await r.text();
-    try { showResult(JSON.parse(raw)); }
-    catch { log.innerText = '❌ خطأ سيرفر (' + r.status + '): ' + raw.slice(0, 250); }
+    try { await showResult(JSON.parse(raw)); }
+    catch { log.innerText = '❌ خطأ سيرفر (' + r.status + '): ' + raw.slice(0, 250); busy = false; }
   } catch (e) {
     log.innerText = '❌ خطأ اتصال: ' + e.message;
+    busy = false;
   }
 }
 
-function showResult(d) {
-  if (d.error || d.detail) { log.innerText = '❌ ' + (d.error || d.detail); return; }
+async function showResult(d) {
+  if (d.error || d.detail) {
+    log.innerText = '❌ ' + (d.error || d.detail);
+    busy = false;
+    return;
+  }
   log.innerText = `أنت: ${d.user_text}\nزقزق (${d.mood}): ${d.reply}`;
+  if (d.audio_b64) {
+    try {
+      const audio = new Audio('data:audio/mp3;base64,' + d.audio_b64);
+      audio.onended = () => {
+        busy = false;
+        if (autoMode && !sleeping) hint.innerText = 'الاستماع التلقائي شغال — اتكلم عادي!';
+      };
+      audio.onerror = () => { busy = false; };
+      await audio.play();
+    } catch (e) {
+      busy = false;
+    }
+  } else {
+    busy = false;
+  }
   if (d.sleep) {
     sleeping = true; stopHandsFree();
     hint.innerText = '😴 زقزق نام! اضغط المايك عشان تصحيه.';
@@ -438,7 +458,7 @@ def mp3_to_esp32_wav(mp3_bytes: bytes) -> bytes:
     return wav_buf.getvalue()
 
 
-async def text_to_esp32_wav(text: str, voice: str) -> bytes:
+async def text_to_mp3(text: str, voice: str) -> bytes:
     mp3_buf = bytearray()
     try:
         communicate = edge_tts.Communicate(text, voice)
@@ -454,7 +474,7 @@ async def text_to_esp32_wav(text: str, voice: str) -> bytes:
         tts.write_to_fp(g_buf)
         mp3_buf.extend(g_buf.getvalue())
 
-    return mp3_to_esp32_wav(bytes(mp3_buf))
+    return bytes(mp3_buf)
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -503,33 +523,41 @@ async def talk(
 
     try:
         ai = await ask_groq_llm(user_text)
-        wav_bytes = await text_to_esp32_wav(ai["reply"], voice)
+        mp3_bytes = await text_to_mp3(ai["reply"], voice)
     except Exception as e:
         return {"error": f"{type(e).__name__}: {e}"}
 
     job_id = str(uuid.uuid4())[:8]
-    job = {"id": job_id, "mood": ai["mood"], "reply": ai["reply"], "sleep": ai["sleep"]}
+    duration_ms = max(1400, min(9000, len(ai["reply"]) * 75))
+    job = {"id": job_id, "mood": ai["mood"], "duration_ms": duration_ms, "sleep": ai["sleep"]}
 
     if KV_URL and KV_TOKEN:
-        await kv_set(f"zaqzaq_audio_{job_id}", base64.b64encode(wav_bytes).decode("ascii"), ex=120)
-        await kv_set("zaqzaq_job", json.dumps(job, ensure_ascii=False), ex=120)
+        await kv_set("zaqzaq_job", json.dumps(job, ensure_ascii=False), ex=60)
     else:
-        LOCAL_AUDIO = wav_bytes
         LOCAL_JOB = job
 
-    return {"id": job_id, "user_text": user_text, **ai}
+    return {
+        "id": job_id,
+        "user_text": user_text,
+        "audio_b64": base64.b64encode(mp3_bytes).decode("ascii"),
+        **ai,
+    }
 
 
 @app.get("/esp/poll")
 async def esp_poll():
+    global LOCAL_JOB
     if KV_URL and KV_TOKEN:
         raw = await kv_get("zaqzaq_job")
         if not raw:
             return {"has_job": False}
+        await kv_del("zaqzaq_job")
         return {"has_job": True, **json.loads(raw)}
     if LOCAL_JOB is None:
         return {"has_job": False}
-    return {"has_job": True, **LOCAL_JOB}
+    job = LOCAL_JOB
+    LOCAL_JOB = None
+    return {"has_job": True, **job}
 
 
 @app.get("/esp/audio/{job_id}")
