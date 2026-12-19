@@ -260,7 +260,7 @@ async function sendAudio(blob) {
   setTimeout(() => { busy = false; if (autoMode && !sleeping) hint.innerText = 'الاستماع التلقائي شغال — اتكلم عادي!'; }, 1800);
 }
 
-async def sendText() {
+async function sendText() {
   const input = document.getElementById('txt');
   const text = input.value.trim();
   if (!text) return;
