@@ -1,10 +1,12 @@
+import base64
+import io
 import json
 import os
-import subprocess
-import tempfile
 import uuid
+import wave
 from pathlib import Path
 
+import av
 import edge_tts
 import httpx
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
@@ -14,14 +16,59 @@ app = FastAPI(title="Zaqzaq Cloud Brain")
 
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 DEFAULT_VOICE = os.environ.get("ZAQZAQ_VOICE", "ar-EG-ShakirNeural")
-MEMORY_FILE = Path(os.environ.get("MEMORY_FILE", "/tmp/zaqzaq_memory.json"))
+KV_URL = os.environ.get("KV_REST_API_URL", "").strip()
+KV_TOKEN = os.environ.get("KV_REST_API_TOKEN", "").strip()
 
-LATEST_JOB = None
-LATEST_AUDIO_BYTES = b""
+MEMORY_FILE = Path("/tmp/zaqzaq_memory.json")
+LOCAL_JOB = None
+LOCAL_AUDIO = b""
 CHAT_HISTORY: list[dict] = []
 
 
-def load_memory() -> dict:
+async def kv_get(key: str) -> str | None:
+    if not KV_URL or not KV_TOKEN:
+        return None
+    async with httpx.AsyncClient(timeout=10) as client:
+        r = await client.get(
+            f"{KV_URL}/get/{key}",
+            headers={"Authorization": f"Bearer {KV_TOKEN}"},
+        )
+        if r.status_code == 200:
+            return r.json().get("result")
+    return None
+
+
+async def kv_set(key: str, value: str, ex: int | None = None) -> None:
+    if not KV_URL or not KV_TOKEN:
+        return
+    url = f"{KV_URL}/set/{key}"
+    if ex:
+        url += f"?EX={ex}"
+    async with httpx.AsyncClient(timeout=10) as client:
+        await client.post(
+            url,
+            headers={"Authorization": f"Bearer {KV_TOKEN}"},
+            content=value.encode("utf-8"),
+        )
+
+
+async def kv_del(key: str) -> None:
+    if not KV_URL or not KV_TOKEN:
+        return
+    async with httpx.AsyncClient(timeout=10) as client:
+        await client.post(
+            f"{KV_URL}/del/{key}",
+            headers={"Authorization": f"Bearer {KV_TOKEN}"},
+        )
+
+
+async def load_memory() -> dict:
+    raw = await kv_get("zaqzaq_memory")
+    if raw:
+        try:
+            return json.loads(raw)
+        except Exception:
+            pass
     if MEMORY_FILE.exists():
         try:
             return json.loads(MEMORY_FILE.read_text(encoding="utf-8"))
@@ -33,12 +80,17 @@ def load_memory() -> dict:
     }
 
 
-def save_memory(mem: dict) -> None:
-    MEMORY_FILE.write_text(json.dumps(mem, ensure_ascii=False, indent=2), encoding="utf-8")
+async def save_memory(mem: dict) -> None:
+    txt = json.dumps(mem, ensure_ascii=False)
+    await kv_set("zaqzaq_memory", txt)
+    try:
+        MEMORY_FILE.write_text(txt, encoding="utf-8")
+    except Exception:
+        pass
 
 
-def build_system_prompt() -> str:
-    mem = load_memory()
+async def build_system_prompt() -> str:
+    mem = await load_memory()
     facts_text = "\n".join(f"- {f}" for f in mem.get("facts", [])[-20:]) or "لا توجد ملاحظات إضافية بعد."
     return f"""أنت "زقزق"، روبوت مساعد مكتبي مصري ذكي، دمه خفيف، سريع البديهة، وبتتكلم بالعامية المصرية الطبيعية.
 خلي ردودك قصيرة ومباشرة (جملة أو جملتين بحد أقصى، أقل من 25 كلمة) عشان تتسمع بسرعة من السماعة.
@@ -111,27 +163,16 @@ HTML_PAGE = """<!DOCTYPE html>
 </div>
 
 <script>
-let autoMode = false;
-let sleeping = false;
-let busy = false;
+let autoMode = false, sleeping = false, busy = false;
 let audioCtx, analyser, micStream, mediaRecorder;
-let chunks = [];
-let speakingNow = false;
-let silenceStart = 0;
-let rafId = null;
+let chunks = [], speakingNow = false, silenceStart = 0, rafId = null;
 
 const autoBtn = document.getElementById('autoBtn');
 const hint = document.getElementById('hint');
 const log = document.getElementById('log');
 const lvl = document.getElementById('lvl');
 
-autoBtn.onclick = async () => {
-  if (!autoMode) {
-    await startHandsFree();
-  } else {
-    stopHandsFree();
-  }
-};
+autoBtn.onclick = async () => { if (!autoMode) await startHandsFree(); else stopHandsFree(); };
 
 async function startHandsFree() {
   try {
@@ -141,9 +182,7 @@ async function startHandsFree() {
     analyser = audioCtx.createAnalyser();
     analyser.fftSize = 512;
     src.connect(analyser);
-
-    autoMode = true;
-    sleeping = false;
+    autoMode = true; sleeping = false;
     autoBtn.classList.add('auto');
     hint.innerText = 'الاستماع التلقائي شغال — اتكلم عادي!';
     monitorMic();
@@ -172,22 +211,14 @@ function monitorMic() {
   const avg = sum / data.length;
   lvl.style.width = Math.min(100, avg * 2.2) + '%';
 
-  const THRESHOLD = 18;
-  const SILENCE_MS = 1200;
-
   if (!busy && !sleeping) {
-    if (avg > THRESHOLD) {
+    if (avg > 18) {
       silenceStart = 0;
-      if (!speakingNow) {
-        speakingNow = true;
-        startClip();
-      }
+      if (!speakingNow) { speakingNow = true; startClip(); }
     } else if (speakingNow) {
       if (!silenceStart) silenceStart = Date.now();
-      else if (Date.now() - silenceStart > SILENCE_MS) {
-        speakingNow = false;
-        silenceStart = 0;
-        stopAndSendClip();
+      else if (Date.now() - silenceStart > 1200) {
+        speakingNow = false; silenceStart = 0; stopAndSendClip();
       }
     }
   }
@@ -200,11 +231,8 @@ function startClip() {
   mediaRecorder.ondataavailable = e => { if (e.data.size > 0) chunks.push(e.data); };
   mediaRecorder.onstop = async () => {
     const blob = new Blob(chunks, { type: 'audio/webm' });
-    if (blob.size > 2500) {
-      await sendAudio(blob);
-    } else {
-      busy = false;
-    }
+    if (blob.size > 2500) await sendAudio(blob);
+    else busy = false;
   };
   mediaRecorder.start();
   autoBtn.classList.add('rec');
@@ -215,11 +243,8 @@ function stopAndSendClip() {
   busy = true;
   autoBtn.classList.remove('rec');
   hint.innerText = 'زقزق بيفكر...';
-  if (mediaRecorder && mediaRecorder.state === 'recording') {
-    mediaRecorder.stop();
-  } else {
-    busy = false;
-  }
+  if (mediaRecorder && mediaRecorder.state === 'recording') mediaRecorder.stop();
+  else busy = false;
 }
 
 async function sendAudio(blob) {
@@ -228,12 +253,10 @@ async function sendAudio(blob) {
   log.innerText = '⏳ جاري الفهم والرد...';
   try {
     const r = await fetch('/api/talk', { method: 'POST', body: fd });
-    const d = await r.json();
-    showResult(d);
+    showResult(await r.json());
   } catch (e) {
     log.innerText = '❌ خطأ اتصال: ' + e.message;
   }
-  // استنى شوية عشان ما يلقطش صدى صوته
   setTimeout(() => { busy = false; if (autoMode && !sleeping) hint.innerText = 'الاستماع التلقائي شغال — اتكلم عادي!'; }, 1800);
 }
 
@@ -241,25 +264,18 @@ async function sendText() {
   const input = document.getElementById('txt');
   const text = input.value.trim();
   if (!text) return;
-  input.value = '';
-  sleeping = false;
-  const fd = new FormData();
-  fd.append('text', text);
+  input.value = ''; sleeping = false;
+  const fd = new FormData(); fd.append('text', text);
   log.innerText = '⏳ زقزق بيفكر...';
   const r = await fetch('/api/talk', { method: 'POST', body: fd });
-  const d = await r.json();
-  showResult(d);
+  showResult(await r.json());
 }
 
 function showResult(d) {
-  if (d.error) {
-    log.innerText = '❌ ' + d.error;
-    return;
-  }
+  if (d.error) { log.innerText = '❌ ' + d.error; return; }
   log.innerText = `أنت: ${d.user_text}\nزقزق (${d.mood}): ${d.reply}`;
   if (d.sleep) {
-    sleeping = true;
-    stopHandsFree();
+    sleeping = true; stopHandsFree();
     hint.innerText = '😴 زقزق نام! اضغط المايك عشان تصحيه.';
   }
   loadMemory();
@@ -309,7 +325,8 @@ async def transcribe_groq(audio_bytes: bytes, filename: str) -> str:
 
 async def ask_groq_llm(user_text: str) -> dict:
     global CHAT_HISTORY
-    messages = [{"role": "system", "content": build_system_prompt()}]
+    sys_prompt = await build_system_prompt()
+    messages = [{"role": "system", "content": sys_prompt}]
     messages.extend(CHAT_HISTORY[-8:])
     messages.append({"role": "user", "content": user_text})
 
@@ -342,11 +359,11 @@ async def ask_groq_llm(user_text: str) -> dict:
 
         remember = parsed.get("remember", "").strip()
         if remember:
-            mem = load_memory()
+            mem = await load_memory()
             if remember not in mem["facts"]:
                 mem["facts"].append(remember)
                 mem["facts"] = mem["facts"][-30:]
-                save_memory(mem)
+                await save_memory(mem)
 
         return {
             "mood": parsed.get("mood", "happy"),
@@ -355,19 +372,33 @@ async def ask_groq_llm(user_text: str) -> dict:
         }
 
 
+def mp3_to_esp32_wav(mp3_bytes: bytes) -> bytes:
+    in_buf = io.BytesIO(mp3_bytes)
+    out_pcm = bytearray()
+    resampler = av.AudioResampler(format="u8", layout="mono", rate=8000)
+    with av.open(in_buf, format="mp3") as container:
+        for frame in container.decode(audio=0):
+            for resampled in resampler.resample(frame):
+                out_pcm.extend(bytes(resampled.planes[0]))
+        for resampled in resampler.resample(None):
+            out_pcm.extend(bytes(resampled.planes[0]))
+
+    wav_buf = io.BytesIO()
+    with wave.open(wav_buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(1)
+        wf.setframerate(8000)
+        wf.writeframes(bytes(out_pcm))
+    return wav_buf.getvalue()
+
+
 async def text_to_esp32_wav(text: str, voice: str) -> bytes:
-    with tempfile.TemporaryDirectory() as tmpdir:
-        mp3_path = Path(tmpdir) / "speech.mp3"
-        wav_path = Path(tmpdir) / "speech.wav"
-        communicate = edge_tts.Communicate(text, voice)
-        await communicate.save(str(mp3_path))
-        cmd = [
-            "ffmpeg", "-y", "-i", str(mp3_path),
-            "-ac", "1", "-ar", "8000", "-acodec", "pcm_u8",
-            str(wav_path),
-        ]
-        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return wav_path.read_bytes()
+    communicate = edge_tts.Communicate(text, voice)
+    mp3_buf = bytearray()
+    async for chunk in communicate.stream():
+        if chunk["type"] == "audio":
+            mp3_buf.extend(chunk["data"])
+    return mp3_to_esp32_wav(bytes(mp3_buf))
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -377,22 +408,22 @@ async def home():
 
 @app.get("/api/memory")
 async def get_memory():
-    return load_memory()
+    return await load_memory()
 
 
 @app.post("/api/memory")
 async def update_memory(profile: str = Form(...)):
-    mem = load_memory()
+    mem = await load_memory()
     mem["profile"] = profile.strip()
-    save_memory(mem)
+    await save_memory(mem)
     return {"ok": True}
 
 
 @app.post("/api/memory/clear")
 async def clear_facts():
-    mem = load_memory()
+    mem = await load_memory()
     mem["facts"] = []
-    save_memory(mem)
+    await save_memory(mem)
     return {"ok": True}
 
 
@@ -402,9 +433,9 @@ async def talk(
     voice: str = Form(default=DEFAULT_VOICE),
     audio: UploadFile | None = File(default=None),
 ):
-    global LATEST_JOB, LATEST_AUDIO_BYTES
+    global LOCAL_JOB, LOCAL_AUDIO
     if not GROQ_API_KEY:
-        return {"error": "GROQ_API_KEY مش متضاف في إعدادات Hugging Face (Secrets)."}
+        return {"error": "GROQ_API_KEY مش متضاف في Environment Variables على Vercel."}
 
     user_text = text.strip()
     if audio is not None:
@@ -418,28 +449,43 @@ async def talk(
     wav_bytes = await text_to_esp32_wav(ai["reply"], voice)
 
     job_id = str(uuid.uuid4())[:8]
-    LATEST_AUDIO_BYTES = wav_bytes
-    LATEST_JOB = {
-        "id": job_id,
-        "mood": ai["mood"],
-        "reply": ai["reply"],
-        "sleep": ai["sleep"],
-    }
+    job = {"id": job_id, "mood": ai["mood"], "reply": ai["reply"], "sleep": ai["sleep"]}
+
+    if KV_URL and KV_TOKEN:
+        await kv_set(f"zaqzaq_audio_{job_id}", base64.b64encode(wav_bytes).decode("ascii"), ex=120)
+        await kv_set("zaqzaq_job", json.dumps(job, ensure_ascii=False), ex=120)
+    else:
+        LOCAL_AUDIO = wav_bytes
+        LOCAL_JOB = job
+
     return {"id": job_id, "user_text": user_text, **ai}
 
 
 @app.get("/esp/poll")
 async def esp_poll():
-    if LATEST_JOB is None:
+    if KV_URL and KV_TOKEN:
+        raw = await kv_get("zaqzaq_job")
+        if not raw:
+            return {"has_job": False}
+        return {"has_job": True, **json.loads(raw)}
+    if LOCAL_JOB is None:
         return {"has_job": False}
-    return {"has_job": True, **LATEST_JOB}
+    return {"has_job": True, **LOCAL_JOB}
 
 
 @app.get("/esp/audio/{job_id}")
 async def esp_audio(job_id: str):
-    global LATEST_JOB
-    if LATEST_JOB is None or LATEST_JOB["id"] != job_id or not LATEST_AUDIO_BYTES:
+    global LOCAL_JOB
+    if KV_URL and KV_TOKEN:
+        b64 = await kv_get(f"zaqzaq_audio_{job_id}")
+        if not b64:
+            raise HTTPException(status_code=404, detail="No audio")
+        await kv_del("zaqzaq_job")
+        await kv_del(f"zaqzaq_audio_{job_id}")
+        return Response(content=base64.b64decode(b64), media_type="audio/wav")
+
+    if LOCAL_JOB is None or LOCAL_JOB["id"] != job_id or not LOCAL_AUDIO:
         raise HTTPException(status_code=404, detail="No audio")
-    data = LATEST_AUDIO_BYTES
-    LATEST_JOB = None
+    data = LOCAL_AUDIO
+    LOCAL_JOB = None
     return Response(content=data, media_type="audio/wav")
