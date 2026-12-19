@@ -248,7 +248,7 @@ function stopAndSendClip() {
   else busy = false;
 }
 
-async def sendAudio(blob) {
+async function sendAudio(blob) {
   const fd = new FormData();
   fd.append('audio', blob, 'voice.webm');
   log.innerText = '⏳ جاري الفهم والرد...';
