@@ -1,5 +1,6 @@
 fastapi==0.115.6
-edge-tts==7.0.0
+edge-tts>=7.3.1
+gTTS>=2.5.0
 httpx==0.28.1
 python-multipart==0.0.20
 av==14.0.1

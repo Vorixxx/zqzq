@@ -9,6 +9,7 @@ from pathlib import Path
 import av
 import edge_tts
 import httpx
+from gtts import gTTS
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse, Response
 
@@ -247,13 +248,15 @@ function stopAndSendClip() {
   else busy = false;
 }
 
-async function sendAudio(blob) {
+async def sendAudio(blob) {
   const fd = new FormData();
   fd.append('audio', blob, 'voice.webm');
   log.innerText = '⏳ جاري الفهم والرد...';
   try {
     const r = await fetch('/api/talk', { method: 'POST', body: fd });
-    showResult(await r.json());
+    const raw = await r.text();
+    try { showResult(JSON.parse(raw)); }
+    catch { log.innerText = '❌ خطأ سيرفر (' + r.status + '): ' + raw.slice(0, 250); }
   } catch (e) {
     log.innerText = '❌ خطأ اتصال: ' + e.message;
   }
@@ -358,7 +361,7 @@ async def ask_groq_llm(user_text: str) -> dict:
         payload = {
             "model": model_name,
             "temperature": 0.6,
-            "max_tokens": 300,
+            "max_tokens": 600,
             "response_format": {"type": "json_object"},
             "messages": messages,
         }
@@ -376,8 +379,20 @@ async def ask_groq_llm(user_text: str) -> dict:
             )
         if resp.status_code != 200:
             raise HTTPException(status_code=500, detail=f"Groq LLM error: {resp.text}")
-        raw = resp.json()["choices"][0]["message"]["content"]
-        parsed = json.loads(raw)
+        raw = resp.json()["choices"][0]["message"]["content"].strip()
+        if raw.startswith("```"):
+            raw = raw.strip("`")
+            if raw.startswith("json"):
+                raw = raw[4:].strip()
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            s_idx = raw.find("{")
+            e_idx = raw.rfind("}")
+            if s_idx >= 0 and e_idx > s_idx:
+                parsed = json.loads(raw[s_idx:e_idx + 1])
+            else:
+                parsed = {"mood": "happy", "reply": raw[:160], "remember": "", "sleep": False}
 
         reply = parsed.get("reply", "أهلاً بيك يا صاحبي!")
         CHAT_HISTORY.append({"role": "user", "content": user_text})
@@ -410,6 +425,10 @@ def mp3_to_esp32_wav(mp3_bytes: bytes) -> bytes:
         for resampled in resampler.resample(None):
             out_pcm.extend(bytes(resampled.planes[0]))
 
+    # حد أقصى 100KB (~12.5 ثانية) لضمان توافق الذاكرة مع الـ ESP32
+    if len(out_pcm) > 100000:
+        out_pcm = out_pcm[:100000]
+
     wav_buf = io.BytesIO()
     with wave.open(wav_buf, "wb") as wf:
         wf.setnchannels(1)
@@ -420,11 +439,21 @@ def mp3_to_esp32_wav(mp3_bytes: bytes) -> bytes:
 
 
 async def text_to_esp32_wav(text: str, voice: str) -> bytes:
-    communicate = edge_tts.Communicate(text, voice)
     mp3_buf = bytearray()
-    async for chunk in communicate.stream():
-        if chunk["type"] == "audio":
-            mp3_buf.extend(chunk["data"])
+    try:
+        communicate = edge_tts.Communicate(text, voice)
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio":
+                mp3_buf.extend(chunk["data"])
+    except Exception:
+        mp3_buf.clear()
+
+    if not mp3_buf:
+        tts = gTTS(text=text, lang="ar")
+        g_buf = io.BytesIO()
+        tts.write_to_fp(g_buf)
+        mp3_buf.extend(g_buf.getvalue())
+
     return mp3_to_esp32_wav(bytes(mp3_buf))
 
 
